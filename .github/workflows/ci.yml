@@ -40,7 +40,7 @@ jobs:
       fail-fast: false
       matrix:
         # List every version that `requires-python` in pyproject.toml promises.
-        python-version: ["3.12", "3.13", "3.14"]
+        python-version: ["3.10", "3.11", "3.12", "3.13", "3.14"]
     env:
       UV_PYTHON: ${{ matrix.python-version }}
     steps:
@@ -55,6 +55,10 @@ jobs:
           if grep -q '^\[tool\.mypy\]' pyproject.toml; then uv run mypy; else echo "no [tool.mypy], skipped"; fi
       - name: Test
         run: uv run pytest
+      - name: Build and smoke-test the wheel
+        run: |
+          uv build
+          uvx --from dist/*.whl envmatch --version
 
   node:
     needs: detect
