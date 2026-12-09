@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import argparse
+import io
 import os
+import stat
 import sys
 from collections.abc import Sequence
 from pathlib import Path
@@ -11,7 +13,7 @@ from pathlib import Path
 from envmatch import __version__
 from envmatch.compare import compare
 from envmatch.parser import EnvFile, parse
-from envmatch.report import Checked, fails, render_json, render_text
+from envmatch.report import Checked, Run, render_json, render_text
 
 EXIT_OK = 0
 EXIT_FINDINGS = 1
@@ -25,7 +27,7 @@ _EPILOG = """\
 exit status:
   0  every file matches the reference (warnings allowed unless --strict)
   1  a key is missing, duplicated or unparsable (or any warning with --strict)
-  2  bad usage, or a file could not be read
+  2  bad usage, a file could not be read, or an internal error
 
 envmatch never prints values, only key names and line numbers, so it is safe
 to run in CI logs.
@@ -73,6 +75,11 @@ def _build_parser() -> argparse.ArgumentParser:
         help="output format (default: text)",
     )
     parser.add_argument(
+        "--skip-missing",
+        action="store_true",
+        help="skip FILEs that do not exist instead of failing (useful in CI and hooks)",
+    )
+    parser.add_argument(
         "--no-color",
         action="store_true",
         help="disable colored output (also honors the NO_COLOR variable)",
@@ -84,16 +91,20 @@ def _build_parser() -> argparse.ArgumentParser:
 def read_env(name: str) -> EnvFile:
     """Read and parse one file, turning every I/O failure into a :class:`ReadError`."""
     path = Path(name)
+    if not path.exists():
+        raise ReadError(f"{name}: file not found")
     try:
-        if not path.exists():
-            raise ReadError(f"{name}: file not found")
-        if not path.is_file():
-            raise ReadError(f"{name}: not a regular file")
-        if path.stat().st_size > MAX_FILE_BYTES:
-            raise ReadError(f"{name}: larger than {MAX_FILE_BYTES} bytes")
-        data = path.read_bytes()
+        # One open, then checks on the open descriptor: the file cannot be swapped
+        # or grow past the cap between the check and the read.
+        with path.open("rb") as handle:
+            if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+                raise ReadError(f"{name}: not a regular file")
+            data = handle.read(MAX_FILE_BYTES + 1)
     except OSError as error:
-        raise ReadError(f"{name}: cannot read file ({error.strerror})") from None
+        reason = "not a regular file" if path.is_dir() else f"cannot read file ({error.strerror})"
+        raise ReadError(f"{name}: {reason}") from None
+    if len(data) > MAX_FILE_BYTES:
+        raise ReadError(f"{name}: larger than {MAX_FILE_BYTES} bytes")
     try:
         text = data.decode("utf-8-sig")
     except UnicodeDecodeError:
@@ -105,26 +116,34 @@ def _use_color(disabled: bool) -> bool:
     return not disabled and not os.environ.get("NO_COLOR") and sys.stdout.isatty()
 
 
-def main(argv: Sequence[str] | None = None) -> int:
-    args = _build_parser().parse_args(argv)
+def _run(args: argparse.Namespace) -> int:
     try:
-        reference = read_env(args.example)
-        checked = [Checked(name, compare(reference, read_env(name))) for name in args.files]
+        run = Run(args.example, read_env(args.example), strict=args.strict)
+        for name in args.files:
+            if args.skip_missing and not Path(name).exists():
+                run.skipped.append(name)
+                continue
+            run.checked.append(Checked(name, compare(run.reference, read_env(name))))
     except ReadError as error:
         print(f"envmatch: error: {error}", file=sys.stderr)
         return EXIT_USAGE
 
     if args.format == "json":
-        output = render_json(args.example, reference, checked, strict=args.strict)
+        sys.stdout.write(render_json(run))
     else:
-        output = render_text(
-            args.example,
-            reference,
-            checked,
-            strict=args.strict,
-            color=_use_color(args.no_color),
-        )
-    sys.stdout.write(output)
+        sys.stdout.write(render_text(run, color=_use_color(args.no_color)))
+    return EXIT_OK if run.ok else EXIT_FINDINGS
 
-    failed = reference.has_problems or any(fails(c.result, strict=args.strict) for c in checked)
-    return EXIT_FINDINGS if failed else EXIT_OK
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = _build_parser().parse_args(argv)
+    # File names come from the command line and may not fit a legacy console
+    # encoding; escape them instead of crashing.
+    for stream in (sys.stdout, sys.stderr):
+        if isinstance(stream, io.TextIOWrapper):
+            stream.reconfigure(errors="backslashreplace")
+    try:
+        return _run(args)
+    except Exception as error:  # a crash must not look like "findings" (exit 1) to CI
+        print(f"envmatch: internal error ({type(error).__name__})", file=sys.stderr)
+        return EXIT_USAGE

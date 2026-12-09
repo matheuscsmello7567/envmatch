@@ -118,6 +118,7 @@ def test_json_output_schema(project: Path, capsys: pytest.CaptureFixture[str]) -
                 "invalid": [{"line": 5, "reason": "missing '='"}],
             }
         ],
+        "skipped": [],
     }
 
 
@@ -125,7 +126,7 @@ def test_color_only_when_requested_by_terminal(
     project: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     (project / ".env").write_text("DATABASE_URL=x\n")
-    monkeypatch.setattr("sys.stdout.isatty", lambda: True)
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
     _, out, _ = run(capsys)
     assert "\x1b[" in out
 
@@ -181,10 +182,10 @@ def test_permission_error_exits_two(
 ) -> None:
     (project / ".env").write_text("DATABASE_URL=x\n")
 
-    def deny(self: Path) -> bytes:
+    def deny(self: Path, *args: object, **kwargs: object) -> object:
         raise PermissionError(13, "Permission denied")
 
-    monkeypatch.setattr(Path, "read_bytes", deny)
+    monkeypatch.setattr(Path, "open", deny)
     code, _, err = run(capsys)
     assert code == EXIT_USAGE
     assert ".env.example: cannot read file (Permission denied)" in err
@@ -226,3 +227,60 @@ def test_runs_as_module(
         runpy.run_module("envmatch", run_name="__main__")
     assert done.value.code == EXIT_FINDINGS
     assert "DEBUG" in capsys.readouterr().out
+
+
+def test_skip_missing_targets(project: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    code, out, _ = run(capsys, "--skip-missing")
+    assert code == EXIT_OK
+    assert "skip  .env (not found)" in out
+
+    code, out, _ = run(capsys, "--skip-missing", "--format", "json")
+    assert code == EXIT_OK
+    assert json.loads(out)["skipped"] == [".env"]
+
+
+def test_strict_json_marks_warnings_as_failures(
+    project: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (project / ".env").write_text("DATABASE_URL=x\nSECRET_KEY=y\nDEBUG=\n")
+    code, out, _ = run(capsys, "--strict", "--format", "json")
+    report = json.loads(out)
+    assert code == EXIT_FINDINGS
+    assert report["strict"] is True
+    assert report["ok"] is False
+    assert report["files"][0]["empty"] == ["DEBUG"]
+
+
+def test_reference_problems_in_json(project: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    (project / ".env.example").write_text("A=\nA=\noops\n")
+    (project / ".env").write_text("A=1\n")
+    code, out, _ = run(capsys, "--format", "json")
+    reference = json.loads(out)["reference"]
+    assert code == EXIT_FINDINGS
+    assert reference["duplicates"] == {"A": [1, 2]}
+    assert reference["invalid"] == [{"line": 3, "reason": "missing '='"}]
+
+
+def test_non_regular_file_is_refused(
+    project: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A FIFO or device opens fine but is not a .env file (and may never end).
+    monkeypatch.setattr("envmatch.cli.stat.S_ISREG", lambda mode: False)
+    code, _, err = run(capsys)
+    assert code == EXIT_USAGE
+    assert ".env.example: not a regular file" in err
+
+
+def test_internal_error_exits_two_without_details(
+    project: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (project / ".env").write_text("DATABASE_URL=x\n")
+
+    def boom(*args: object) -> None:
+        raise RuntimeError(SECRET)
+
+    monkeypatch.setattr("envmatch.cli.compare", boom)
+    code, out, err = run(capsys)
+    assert code == EXIT_USAGE
+    assert "internal error (RuntimeError)" in err
+    assert SECRET not in out + err

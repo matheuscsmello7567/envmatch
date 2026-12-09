@@ -1,4 +1,4 @@
-"""Render comparison results as human text or machine-readable JSON.
+"""Render a check run as human text or machine-readable JSON.
 
 Both renderers receive only key names, line numbers and fixed reason strings, so
 nothing they print can contain a value from an ``.env`` file.
@@ -7,8 +7,7 @@ nothing they print can contain a value from an ``.env`` file.
 from __future__ import annotations
 
 import json
-from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from envmatch.compare import Comparison
 from envmatch.parser import EnvFile
@@ -26,11 +25,27 @@ class Checked:
     result: Comparison
 
 
-def fails(result: Comparison, *, strict: bool) -> bool:
-    return result.has_errors or (strict and result.has_warnings)
+@dataclass(frozen=True)
+class Run:
+    """Everything one invocation checked, and the pass/fail rules applied to it."""
+
+    reference_path: str
+    reference: EnvFile
+    checked: list[Checked] = field(default_factory=list)
+    skipped: list[str] = field(default_factory=list)
+    strict: bool = False
+
+    def fails(self, result: Comparison) -> bool:
+        return result.has_errors or (self.strict and result.has_warnings)
+
+    @property
+    def ok(self) -> bool:
+        return not self.reference.has_problems and not any(
+            self.fails(item.result) for item in self.checked
+        )
 
 
-def _lines_of(file: EnvFile) -> list[tuple[str, str]]:
+def _problem_rows(file: EnvFile) -> list[tuple[str, str]]:
     """Parse problems as (severity, text) pairs."""
     rows = [
         ("error", f"duplicate  {key} (lines {', '.join(map(str, lines))})")
@@ -40,55 +55,54 @@ def _lines_of(file: EnvFile) -> list[tuple[str, str]]:
     return rows
 
 
-def render_text(
-    reference_path: str,
-    reference: EnvFile,
-    checked: Sequence[Checked],
-    *,
-    strict: bool,
-    color: bool,
-) -> str:
+def _finding_rows(result: Comparison) -> list[tuple[str, str]]:
+    rows: list[tuple[str, str]] = []
+    if result.missing:
+        rows.append(("error", f"missing    {', '.join(result.missing)}"))
+    rows += _problem_rows(result.target)
+    if result.extra:
+        rows.append(("warning", f"extra      {', '.join(result.extra)} (warning)"))
+    if result.empty:
+        rows.append(("warning", f"empty      {', '.join(result.empty)} (warning)"))
+    return rows
+
+
+def render_text(run: Run, *, color: bool) -> str:
     def paint(text: str, code: str) -> str:
         return f"{code}{text}{_RESET}" if color else text
 
+    def indent(rows: list[tuple[str, str]]) -> list[str]:
+        return [f"      {paint(text, _RED if sev == 'error' else _YELLOW)}" for sev, text in rows]
+
     fail_tag = paint("FAIL", _RED + _BOLD)
+    reference = run.reference_path
     out: list[str] = []
 
-    if reference.has_problems:
-        out.append(f"{fail_tag}  {reference_path} (reference)")
-        out += [f"      {text}" for _, text in _lines_of(reference)]
+    if run.reference.has_problems:
+        out.append(f"{fail_tag}  {reference} (reference)")
+        out += indent(_problem_rows(run.reference))
 
-    for item in checked:
+    out += [f"{paint('skip', _YELLOW)}  {name} (not found)" for name in run.skipped]
+
+    for item in run.checked:
         result = item.result
-        if not fails(result, strict=strict) and not result.has_warnings:
-            count = len(reference.keys)
-            out.append(
-                f"{paint('ok', _GREEN)}    {item.path} matches {reference_path} ({count} keys)"
-            )
-            continue
-        tag = fail_tag if fails(result, strict=strict) else paint("WARN", _YELLOW)
-        out.append(f"{tag}  {item.path}")
-        rows: list[tuple[str, str]] = []
-        if result.missing:
-            rows.append(("error", f"missing    {', '.join(result.missing)}"))
-        rows += _lines_of(result.target)
-        if result.extra:
-            rows.append(("warning", f"extra      {', '.join(result.extra)} (warning)"))
-        if result.empty:
-            rows.append(("warning", f"empty      {', '.join(result.empty)} (warning)"))
-        for severity, text in rows:
-            out.append(f"      {paint(text, _RED if severity == 'error' else _YELLOW)}")
+        if run.fails(result):
+            out.append(f"{fail_tag}  {item.path}")
+        elif result.has_warnings:
+            out.append(f"{paint('WARN', _YELLOW)}  {item.path}")
+        else:
+            keys = len(run.reference.keys)
+            out.append(f"{paint('ok', _GREEN)}    {item.path} matches {reference} ({keys} keys)")
+        out += indent(_finding_rows(result))
 
-    failed = sum(fails(item.result, strict=strict) for item in checked)
+    failed = sum(run.fails(item.result) for item in run.checked)
     if failed:
-        out.append(
-            paint(f"{failed} of {len(checked)} file(s) do not match {reference_path}", _RED)
-        )
-    elif reference.has_problems:
-        out.append(paint(f"{reference_path} has problems; fix it first", _RED))
+        summary = paint(f"{failed} of {len(run.checked)} file(s) do not match {reference}", _RED)
+    elif run.reference.has_problems:
+        summary = paint(f"{reference} has problems; fix it first", _RED)
     else:
-        out.append(paint(f"all {len(checked)} file(s) match {reference_path}", _GREEN))
-    return "\n".join(out) + "\n"
+        summary = paint(f"all {len(run.checked)} file(s) match {reference}", _GREEN)
+    return "\n".join([*out, summary]) + "\n"
 
 
 def _problems(file: EnvFile) -> dict[str, object]:
@@ -98,30 +112,27 @@ def _problems(file: EnvFile) -> dict[str, object]:
     }
 
 
-def render_json(
-    reference_path: str,
-    reference: EnvFile,
-    checked: Sequence[Checked],
-    *,
-    strict: bool,
-) -> str:
-    files = [
-        {
-            "path": item.path,
-            "ok": not fails(item.result, strict=strict),
-            "missing": item.result.missing,
-            "extra": item.result.extra,
-            "empty": item.result.empty,
-            **_problems(item.result.target),
-        }
-        for item in checked
-    ]
-    ok = not reference.has_problems and all(entry["ok"] for entry in files)
+def render_json(run: Run) -> str:
     document = {
         "schema_version": SCHEMA_VERSION,
-        "ok": ok,
-        "strict": strict,
-        "reference": {"path": reference_path, "keys": len(reference.keys), **_problems(reference)},
-        "files": files,
+        "ok": run.ok,
+        "strict": run.strict,
+        "reference": {
+            "path": run.reference_path,
+            "keys": len(run.reference.keys),
+            **_problems(run.reference),
+        },
+        "files": [
+            {
+                "path": item.path,
+                "ok": not run.fails(item.result),
+                "missing": item.result.missing,
+                "extra": item.result.extra,
+                "empty": item.result.empty,
+                **_problems(item.result.target),
+            }
+            for item in run.checked
+        ],
+        "skipped": run.skipped,
     }
     return json.dumps(document, indent=2) + "\n"

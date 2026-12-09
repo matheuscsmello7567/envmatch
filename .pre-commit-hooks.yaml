@@ -2,6 +2,8 @@
   name: envmatch
   description: Check that .env files define every key .env.example promises.
   entry: envmatch
+  # .env is git-ignored, so it is absent in CI: skip it there instead of failing.
+  args: [--skip-missing]
   language: python
   pass_filenames: false
   always_run: true
