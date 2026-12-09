@@ -1,0 +1,7 @@
+- id: envmatch
+  name: envmatch
+  description: Check that .env files define every key .env.example promises.
+  entry: envmatch
+  language: python
+  pass_filenames: false
+  always_run: true
