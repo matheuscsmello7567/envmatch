@@ -83,3 +83,46 @@ def test_backslash_newline_inside_double_quotes_continues_the_value() -> None:
     env = parse('A="first line\\\nsecond line"\nB=1')
     assert list(env.keys) == ["A", "B"]
     assert env.invalid == []
+
+
+SECRET_CHUNK = "U2VjcmV0UGFydFR3bw"
+
+
+@pytest.mark.parametrize(
+    "tail",
+    [
+        f"{SECRET_CHUNK}=",  # long chunk, single padding: used to read as a key
+        "aGk0=",  # short mixed-case chunk
+        "ab+c=",  # '+' and '/' never appear in a key
+        f"{SECRET_CHUNK}\n{SECRET_CHUNK[:9]}x=",  # several chunks, one error
+    ],
+)
+def test_unquoted_base64_continuation_is_invalid_without_text(tail: str) -> None:
+    env = parse(f"KEY=MIIBOgIBAAJBAKj34GkxFhD90vcNLYLInFEX6Ppy\n{tail}\nNEXT=1")
+    assert list(env.keys) == ["KEY", "NEXT"]
+    assert [(i.line, i.reason) for i in env.invalid] == [
+        (2, "unquoted multi-line value; wrap it in double quotes")
+    ]
+    assert SECRET_CHUNK not in repr(env)
+    assert "aGk0" not in repr(env)
+
+
+@pytest.mark.parametrize("line", ["DEBUG=", "debug=", "PORT=8080", "QUJD=", "A_B="])
+def test_key_after_base64_value_is_still_a_key(line: str) -> None:
+    env = parse(f"TOKEN=MIIBOgIBAAJBAKj34GkxFhD90vcNLYLInFEX6Ppy\n{line}")
+    assert env.invalid == []
+    assert len(env.keys) == 2
+
+
+def test_continuation_block_stops_at_a_real_key() -> None:
+    env = parse(f"KEY=MIIBOgIBAAJBAKj34GkxFhD90vcNLYLInFEX6Ppy\n{SECRET_CHUNK}=\nDEBUG=")
+    assert list(env.keys) == ["KEY", "DEBUG"]
+    assert len(env.invalid) == 1
+
+
+@pytest.mark.parametrize("separator", ["", "# comment\n"])
+def test_no_run_after_short_value_or_comment(separator: str) -> None:
+    short = parse("KEY=abc\naGk0=")
+    assert list(short.keys) == ["KEY", "aGk0"]
+    broken = parse(f"KEY=MIIBOgIBAAJBAKj34GkxFhD90vcNLYLInFEX6Ppy\n\n{separator}aGk0=")
+    assert list(broken.keys) == ["KEY", "aGk0"]

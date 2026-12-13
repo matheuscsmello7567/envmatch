@@ -127,7 +127,11 @@ needs to know that a key exists and whether it is empty.
 - **A broken file cannot leak a secret as a key name.** Only LF/CRLF/CR end a line
   (`str.splitlines()` would also split on form feeds and Unicode separators), and an
   unquoted multi-line PEM block is reported as one invalid line, so a padded base64
-  line like `QUJD==` is never printed as a "key".
+  line like `QUJD==` is never printed as a "key". The same goes for a wrapped base64
+  value without quotes: after an unquoted value of 16+ base64 characters, a following
+  chunk such as `U2VjcmV0UGFydFR3bw=` is reported as an invalid line, without its text.
+  A short chunk in a single letter case (`QUJD=`) looks exactly like a key (`DEBUG=`)
+  and cannot be told apart, so always quote multi-line values.
 - **Hostile input stays cheap.** Files over 1 MiB, non-regular files and invalid
   UTF-8 are refused (exit `2`), size and type are checked on the open file
   descriptor, and an unterminated quote is scanned in linear time.
