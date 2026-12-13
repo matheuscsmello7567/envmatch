@@ -71,7 +71,7 @@ it when absent):
 ```yaml
 repos:
   - repo: https://github.com/matheuscsmello7567/envmatch
-    rev: v0.1.0
+    rev: v0.1.1
     hooks:
       - id: envmatch
 ```
