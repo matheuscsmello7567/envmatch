@@ -11,7 +11,11 @@ Supported grammar, one assignment per line::
 
 Keys follow POSIX shell rules: ``[A-Za-z_][A-Za-z0-9_]*``. Only LF, CRLF and CR end
 a line. An unquoted value may not span lines: an unquoted PEM block, or a value
-starting with '=', is reported as one invalid line.
+starting with '=', is reported as one invalid line. So is a wrapped base64 value
+without quotes: after an unquoted value of 16+ base64 characters, the chunks that
+follow (``U2VjcmV0UGFydFR3bw=`` would otherwise read as a key) become one invalid
+line. A short chunk in one letter case (``QUJD=``) cannot be told from a real key
+(``DEBUG=``) and stays a key: quote multi-line values.
 
 Security: the parser keeps only key names, line numbers and an "is empty" flag.
 Values and raw line text are dropped as soon as they are read, so no report, error
@@ -27,6 +31,12 @@ _KEY = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _EXPORT = re.compile(r"export\s+")
 _INLINE_COMMENT = re.compile(r"\s#")
 _NEWLINE = re.compile(r"\r\n|\r|\n")
+# An unquoted value that looks like the first line of a wrapped base64 secret.
+_BASE64_VALUE = re.compile(r"[A-Za-z0-9+/]{16,}={0,2}")
+# A whole line shaped like a base64 chunk (the padding may make it look like KEY=).
+_BASE64_LINE = re.compile(r"[A-Za-z0-9+/]+={0,2}")
+_CONTINUATION = "unquoted multi-line value; wrap it in double quotes"
+_LONG_CHUNK = 16
 
 
 @dataclass(frozen=True)
@@ -97,12 +107,21 @@ def parse(text: str) -> EnvFile:
     # feeds and Unicode separators, hiding text from validation and shifting numbers.
     lines = _NEWLINE.split(text)
     index = 0
+    # True right after an unquoted value that looks like wrapped base64.
+    base64_run = False
     while index < len(lines):
         number = index + 1
         raw = lines[index].strip()
         index += 1
         if not raw or raw.startswith("#"):
+            base64_run = False
             continue
+        if base64_run and _is_base64_continuation(raw):
+            index = _skip_base64_block(lines, index)
+            env.invalid.append(Invalid(number, _CONTINUATION))
+            base64_run = False
+            continue
+        base64_run = False
         try:
             key, value = _split_assignment(raw)
             stripped = value.lstrip()
@@ -123,6 +142,7 @@ def parse(text: str) -> EnvFile:
             else:
                 _reject_unquoted_continuation(stripped, lines, index)
                 empty = _is_empty_unquoted(value)
+                base64_run = _BASE64_VALUE.fullmatch(stripped.rstrip()) is not None
         except _LineError as error:
             env.invalid.append(Invalid(number, error.reason))
             if error.resume is not None:
@@ -146,6 +166,33 @@ def _reject_unquoted_continuation(value: str, lines: list[str], index: int) -> N
         while index < len(lines) and "-----END" not in lines[index]:
             index += 1
         raise _LineError("unquoted multi-line value; wrap it in double quotes", index + 1)
+
+
+def _is_base64_continuation(line: str) -> bool:
+    """Whether ``line`` reads as the next chunk of a wrapped base64 value.
+
+    Only asked right after an unquoted base64-looking value. A chunk ending in a
+    single '=' parses as ``CHUNK=`` (a key with an empty value) and would be printed
+    as a key name. A real key is told apart by its shape: ``DEBUG=`` or ``debug=``
+    stays a key; a long or mixed-case chunk such as ``U2VjcmV0UGFydFR3bw=`` does not.
+    """
+    if _BASE64_LINE.fullmatch(line) is None:
+        return False
+    if "=" not in line:
+        return True  # "missing '='" anyway: report it with the block, not alone
+    body = line.rstrip("=")
+    if len(body) >= _LONG_CHUNK or "+" in body or "/" in body:
+        return True
+    has_lower = any(c.islower() for c in body)
+    has_upper_or_digit = any(c.isupper() or c.isdigit() for c in body)
+    return has_lower and has_upper_or_digit
+
+
+def _skip_base64_block(lines: list[str], index: int) -> int:
+    """Index of the first line after the run of continuation chunks starting at ``index``."""
+    while index < len(lines) and _is_base64_continuation(lines[index].strip()):
+        index += 1
+    return index
 
 
 def _split_assignment(line: str) -> tuple[str, str]:
